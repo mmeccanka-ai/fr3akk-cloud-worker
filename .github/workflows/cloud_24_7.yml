@@ -1,0 +1,54 @@
+name: Cloud 24/7 Worker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/20 * * * *'
+
+concurrency:
+  group: fr3akk-24-7-singleton
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout runtime
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run 24/7 Cloud Service
+        env:
+          FUNPAY_GOLDEN_KEY: ${{ secrets.FUNPAY_GOLDEN_KEY }}
+          KOSELL_API_KEY: ${{ secrets.KOSELL_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_STATE_REPO: ${{ secrets.HF_STATE_REPO }}
+          FUNPAY_PROXY: ${{ secrets.FUNPAY_PROXY }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DATA_DIR: data
+          HIDE_PUBLIC_STATS: "1"
+          MAX_RUNTIME_SECONDS: "19800"
+        run: python -u -m app.main --config config.cloud.json --run
+
+      - name: Hand off baton to next 24/7 shift
+        if: always() && !cancelled()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_PAT}" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/cloud_24_7.yml/dispatches" \
+            -d "{\"ref\":\"${BRANCH}\"}" || true

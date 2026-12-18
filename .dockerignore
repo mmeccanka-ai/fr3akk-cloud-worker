@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+data/
+tests/
+*.exe
+*.spec
+*.zip
+config.json
+CLOUD_ENV_VARS.txt
+CLOUD_24_7_ACTIVE.txt
+app/desktop_app.py
+app/gui.py
+app/ui/

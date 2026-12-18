@@ -1,2 +1,3 @@
-# fr3akk-cloud-worker
-24/7 automated cloud background worker
+# Cloud 24/7 Worker
+
+Automated Python 3.12 background service.

@@ -1,0 +1,73 @@
+{
+  "funpay_golden_key": "",
+  "funpay_proxy": null,
+  "funpay_user_agent": null,
+  "kosell_api_key": "",
+  "kosell_base_url": "https://ru.kosell.store/api/v1",
+  "kosell_verify_before_issue": true,
+  "sync_interval_seconds": 60,
+  "runner_delay_seconds": 4.0,
+  "data_dir": "data",
+  "log_level": "INFO",
+  "template": {
+    "enabled": true,
+    "category_mode": "auto_per_game",
+    "preferred_subcategory": "accounts",
+    "only_funpay_category_games": true,
+    "category_id": null,
+    "subcategory_id": null,
+    "template_lot_id": null,
+    "title_template_ru": "【🔥FR3AKK🔥】⋆⟡{game} АРЕНДА {hours_text}⟡⋆ 【⚡】⋆⟡АВТОВЫДАЧА 24/7⟡⋆",
+    "title_template_en": "【🔥FR3AKK🔥】⋆⟡{game} RENTAL {hours_en}⟡⋆ 【⚡】⋆⟡AUTO DELIVERY 24/7⟡⋆",
+    "description_template_ru": "🔥 Магазин FR3AKK — автоматическая аренда Steam-аккаунтов 24/7!\n\n🎮 Игра: {game}\n⏳ Срок аренды: {hours_text}\n⚡ Моментальная выдача логина и пароля в чат сразу после оплаты.\n📲 Код Steam Guard приходит автоматически — просто напишите !код в чат.\n\n📌 Правила аренды (FR3AKK):\n• Запрещено менять данные, почту и пароль аккаунта.\n• Запрещено использовать читы и стороннее ПО.\n• По любым вопросам пишите в чат — всегда поможем!",
+    "description_template_en": "🔥 FR3AKK Store — 24/7 instant Steam account rental!\n\n🎮 Game: {game}\n⏳ Duration: {hours_en}\n⚡ Instant automatic delivery right after payment.\n📲 Type !code in chat to get your Steam Guard code automatically.",
+    "durations": [3, 6, 12, 24, 48, 96],
+    "auto_all_available_games": false,
+    "default_lot_amount": 10
+  },
+  "pricing": {
+    "markups": {
+      "1": { "percent": 50.0, "fixed": 0.0 },
+      "3": { "percent": 50.0, "fixed": 0.0 },
+      "6": { "percent": 50.0, "fixed": 0.0 },
+      "12": { "percent": 50.0, "fixed": 0.0 },
+      "24": { "percent": 50.0, "fixed": 0.0 },
+      "48": { "percent": 50.0, "fixed": 0.0 },
+      "96": { "percent": 50.0, "fixed": 0.0 }
+    },
+    "min_profit": 5.0,
+    "round_step": 1.0,
+    "funpay_fee_percent": 0.0,
+    "max_cost_ratio": 1.0,
+    "sync_base_lot_price_to_kosell": true
+  },
+  "balance": {
+    "currency": "RUB",
+    "min_balance": 50.0,
+    "warning_thresholds": [500.0, 250.0, 200.0, 150.0, 100.0],
+    "auto_reactivate_after_topup": true,
+    "check_interval_seconds": 45
+  },
+  "ai_responder": {
+    "enabled": false,
+    "provider": "gemini",
+    "api_key": "",
+    "model": "gemini-2.5-flash",
+    "base_url": "https://api.groq.com/openai/v1",
+    "system_prompt": "Ты вежливый и краткий помощник продавца FR3AKK по аренде Steam-аккаунтов на FunPay. Отвечай на русском языке, коротко (1-4 предложения). Доступные сроки аренды: 3, 6, 12, 24, 48 и 96 часов. После оплаты аккаунт выдаётся автоматически в чат, а код Steam Guard можно получить командой !код. Если покупатель просит возврат, жалуется на невалид или требует человека — скажи, что позвал продавца, и добавь [CALL_SELLER].",
+    "cooldown_seconds": 12,
+    "max_history_messages": 8,
+    "reply_only_without_active_rental": false
+  },
+  "telegram": {
+    "enabled": false,
+    "bot_token": "",
+    "admin_chat_ids": []
+  },
+  "web": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "games": []
+}
