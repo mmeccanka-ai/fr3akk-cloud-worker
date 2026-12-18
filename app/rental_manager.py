@@ -357,6 +357,24 @@ class RentalManager:
             subcat_lots_cache: dict[int, list] = {}
             balance_locked = self.balance_monitor.is_locked
 
+            # Phase 0: Delete all managed template lots whose KOSell game is currently in cooldown (0 accounts)
+            # FIRST so their slots (< 500 FunPay limit) free up immediately for games coming back in stock!
+            if not balance_locked:
+                managed_pids = sorted(
+                    {
+                        rec.kosell_product_id
+                        for rec in self.storage.get_all_managed_lots()
+                        if rec.base_lot_id < 0 and rec.kosell_product_id > 0
+                    }
+                )
+                for pid in managed_pids:
+                    if self._stop_event.is_set():
+                        break
+                    p_obj = by_id.get(pid)
+                    if p_obj is None or not p_obj.is_available:
+                        removed = await self._delete_lots_for_product(pid)
+                        stats["deactivated"] += removed
+
             lot_limit_hit = False
             for mapping in mappings:
                 if self._stop_event.is_set():
@@ -373,6 +391,24 @@ class RentalManager:
                             stats=stats,
                             subcat_lots_cache=subcat_lots_cache,
                         )
+                        continue
+
+                    # Resolve product ID and existing managed lots for this game
+                    pid_for_check = product.id if product else (mapping.kosell_product_id or 0)
+                    existing_for_game = (
+                        self.storage.get_managed_lots_for_base(-pid_for_check)
+                        if pid_for_check
+                        else {}
+                    )
+
+                    # If game is in cooldown / out of stock on KOSell (0 available accounts),
+                    # DELETE its existing lots from FunPay immediately (frees 500-lot cap slots too!).
+                    # When accounts become available again, sync will automatically re-create them!
+                    if (product is None or not product.is_available) and not balance_locked:
+                        if existing_for_game and pid_for_check:
+                            stats["games"] += 1
+                            removed = await self._delete_lots_for_product(pid_for_check)
+                            stats["deactivated"] += removed
                         continue
 
                     # Resolve target FunPay subcategory for this game.
@@ -558,9 +594,18 @@ class RentalManager:
         for h in durations:
             if self._stop_event.is_set():
                 return
-            should_active = (not balance_locked) and duration_available.get(h, False)
+            is_duration_in_stock = duration_available.get(h, False)
+            should_active = (not balance_locked) and is_duration_in_stock
             cost = quotes.get(h)
             rec = existing_lots.get(h)
+
+            # If this duration is in cooldown / unavailable on KOSell (and not just balance-locked),
+            # DELETE the existing FunPay lot so it disappears while in cooldown and gets re-created once available!
+            if not is_duration_in_stock and not balance_locked:
+                if rec is not None:
+                    await self._delete_single_managed_lot(rec)
+                    stats["deactivated"] += 1
+                continue
 
             if cost is not None:
                 effective_price = calculate_selling_price(
@@ -1170,17 +1215,8 @@ class RentalManager:
             if order.status is not OrderStatus.PAID:
                 continue
             existing = self.storage.get_order(order.id)
-            if existing and existing.status in ("processing", "delivered", "extended", "failed"):
+            if existing and existing.status in ("processing", "delivered", "extended", "refunded", "failed"):
                 continue
-            if existing and existing.status == "waiting_stock":
-                # Quietly check if an account freed up on KOSell without spamming chat or logs
-                try:
-                    by_id, _ = await self._fetch_products_map()
-                    prod = by_id.get(existing.kosell_product_id)
-                    if prod is None or prod.available_accounts <= 0:
-                        continue
-                except Exception:
-                    continue
             await self.fulfill_order_by_id(
                 order.id,
                 fallback_chat_id=order.chat_id,
@@ -1204,20 +1240,21 @@ class RentalManager:
             fallback_subcat_name=event.order.subcategory_name or "",
         )
 
-    async def _disable_lots_for_product(self, kosell_product_id: int) -> int:
-        """Immediately deactivate all managed FunPay lots for an out-of-stock KOSell game."""
-        if kosell_product_id <= 0:
-            return 0
-        disabled = 0
-        lots_map = self.storage.get_managed_lots_for_base(-kosell_product_id)
-        for h, rec in lots_map.items():
-            try:
-                changed = await self.funpay.set_lot_active(rec.funpay_lot_id, False)
-                if changed:
-                    disabled += 1
+    async def _delete_single_managed_lot(self, rec: ManagedLotRecord) -> bool:
+        """Delete one managed lot from FunPay and remove its managed_lots row so it re-creates when back in stock."""
+        removed_remote = False
+        try:
+            if hasattr(self.funpay, "delete_lot"):
+                await self.funpay.delete_lot(
+                    rec.funpay_lot_id,
+                    subcategory_id=rec.subcategory_id if rec.subcategory_id > 0 else None,
+                )
+                removed_remote = True
+            else:
+                removed_remote = await self.funpay.set_lot_active(rec.funpay_lot_id, False)
                 self.storage.upsert_managed_lot(
                     base_lot_id=rec.base_lot_id,
-                    hours=h,
+                    hours=rec.hours,
                     funpay_lot_id=rec.funpay_lot_id,
                     kosell_product_id=rec.kosell_product_id,
                     subcategory_id=rec.subcategory_id,
@@ -1228,9 +1265,33 @@ class RentalManager:
                     disabled_by_balance=rec.disabled_by_balance,
                     disabled_by_stock=True,
                 )
-            except Exception as exc:
-                logger.warning("Не удалось отключить лот #%s (нет в наличии): %s", rec.funpay_lot_id, exc)
-        return disabled
+                return removed_remote
+        except Exception as exc:
+            err_s = str(exc).lower()
+            if "not found" not in err_s and "не найден" not in err_s:
+                logger.warning("Не удалось удалить лот #%s в КД: %s", rec.funpay_lot_id, exc)
+                return False
+            removed_remote = True
+
+        self.storage.delete_managed_lot(rec.base_lot_id, rec.hours)
+        return removed_remote
+
+    async def _delete_lots_for_product(self, kosell_product_id: int) -> int:
+        """Immediately DELETE all managed FunPay lots for an out-of-stock (in cooldown) KOSell game."""
+        if kosell_product_id <= 0:
+            return 0
+        deleted = 0
+        lots_map = self.storage.get_managed_lots_for_base(-kosell_product_id)
+        for rec in list(lots_map.values()):
+            if await self._delete_single_managed_lot(rec):
+                deleted += 1
+        if deleted:
+            logger.info(
+                "🗑️ Удалено %d лотов игры #%d (в КД на KOSell — вернутся автоматически при появлении аккаунтов).",
+                deleted,
+                kosell_product_id,
+            )
+        return deleted
 
     async def fulfill_order_by_id(
         self,
@@ -1246,7 +1307,7 @@ class RentalManager:
         lock = self._order_locks.setdefault(order_id, asyncio.Lock())
         async with lock:
             existing = self.storage.get_order(order_id)
-            if existing and existing.status in ("processing", "delivered", "extended", "failed"):
+            if existing and existing.status in ("processing", "delivered", "extended", "refunded", "failed"):
                 return
             already_notified_buyer = existing is not None and existing.status in ("waiting_stock", "failed")
 
@@ -1432,38 +1493,63 @@ class RentalManager:
                 await self.balance_monitor.check_balance()
             except Exception as exc:
                 err_low = str(exc).lower()
-                is_no_stock = "no available accounts" in err_low
+                is_no_stock = (
+                    "no available accounts" in err_low
+                    or "нет свободных" in err_low
+                    or "out of stock" in err_low
+                )
                 logger.exception("Ошибка выдачи заказа #%s: %s", order_id, exc)
-                order_rec.status = "waiting_stock" if is_no_stock else "failed"
-                self.storage.save_order(order_rec)
 
                 if is_no_stock:
-                    off_cnt = await self._disable_lots_for_product(kosell_product_id)
-                    logger.info(
-                        "📦 Отключено %d лотов на FunPay для '%s' (нет свободных аккаунтов на KOSell).",
-                        off_cnt,
-                        order_rec.game_name,
-                    )
+                    deleted_cnt = await self._delete_lots_for_product(kosell_product_id)
+                    refunded_ok = False
+                    if hasattr(self.funpay, "refund_order"):
+                        try:
+                            await self.funpay.refund_order(order_id)
+                            refunded_ok = True
+                        except Exception as ref_exc:
+                            logger.error("Не удалось выполнить авто-возврат заказа #%s: %s", order_id, ref_exc)
 
-                if not already_notified_buyer:
+                    order_rec.status = "refunded" if refunded_ok else "failed"
+                    self.storage.save_order(order_rec)
+
                     try:
-                        if is_no_stock:
-                            fail_msg = (
-                                f"⚠️ Прямо сейчас все свободные аккаунты «{order_rec.game_name}» заняты в аренде на сервере. "
-                                f"Как только аккаунт освободится — бот выдаст его автоматически в этот чат, "
-                                f"либо продавец сделает вам возврат средств!"
+                        if refunded_ok:
+                            buyer_msg = (
+                                f"💸 К сожалению, все аккаунты «{order_rec.game_name}» сейчас в КД (разобраны в аренду). "
+                                f"Я сразу автоматически вернул вам деньги за заказ #{order_id} и временно удалил лот с витрины — "
+                                f"как только аккаунт освободится, лот снова появится!"
                             )
                         else:
+                            buyer_msg = (
+                                f"⚠️ Все свободные аккаунты «{order_rec.game_name}» сейчас заняты в аренде. "
+                                f"Продавец уже уведомлён и сейчас оформит вам возврат средств!"
+                            )
+                        await self.funpay.send_message(chat_id, buyer_msg)
+                    except Exception:
+                        pass
+
+                    await self._notify_seller(
+                        f"💸 {'Выполнен авто-возврат' if refunded_ok else 'Требуется ручной возврат'} заказа #{order_id} "
+                        f"({order_rec.game_name}, {hours_text}): нет свободных аккаунтов на KOSell "
+                        f"(удалено лотов в КД: {deleted_cnt}).",
+                        None,
+                    )
+                else:
+                    order_rec.status = "failed"
+                    self.storage.save_order(order_rec)
+                    if not already_notified_buyer:
+                        try:
                             fail_msg = self.config.messages.delivery_failed_buyer.format(
                                 game=order_rec.game_name, hours=duration_hours, hours_text=hours_text
                             )
-                        await self.funpay.send_message(chat_id, fail_msg)
-                    except Exception:
-                        pass
-                    await self._notify_seller(
-                        f"❌ Ошибка автовыдачи заказа #{order_id} ({order_rec.game_name}, {hours_text}): {exc}",
-                        None,
-                    )
+                            await self.funpay.send_message(chat_id, fail_msg)
+                        except Exception:
+                            pass
+                        await self._notify_seller(
+                            f"❌ Ошибка автовыдачи заказа #{order_id} ({order_rec.game_name}, {hours_text}): {exc}",
+                            None,
+                        )
                 try:
                     await self.balance_monitor.check_balance()
                 except Exception:

@@ -407,6 +407,18 @@ class FunPayService:
             logger.info("Лот #%s -> %s", lot_id, "ВКЛЮЧЁН" if active else "ВЫКЛЮЧЕН")
             return True
 
+    async def delete_lot(self, lot_id: int, *, subcategory_id: int | None = None) -> None:
+        """Delete a lot from FunPay via deleted=1 (used when game is in cooldown / out of stock)."""
+        async with self._write_lock:
+            await self.client.lots.delete_lot(lot_id, subcategory_id=subcategory_id)
+            logger.info("🗑️ Лот #%s удалён с витрины (игра в КД на KOSell)", lot_id)
+
+    async def refund_order(self, order_id: str) -> None:
+        """Automatically refund a paid FunPay order back to the buyer."""
+        async with self._write_lock:
+            await self.client.orders.refund(order_id)
+            logger.info("💸 Выполнен автоматический возврат средств по заказу #%s", order_id)
+
     async def get_order(self, order_id: str) -> Order:
         return await self.client.orders.get_order(order_id)
 
