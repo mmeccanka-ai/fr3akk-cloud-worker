@@ -67,6 +67,10 @@ ORDER_COMPLETED_PROMPT_TEXT = (
     "и нажмите кнопку «Подтвердить выполнение заказа»."
 )
 ORDER_CONFIRMED_REVIEW_ASK_TEXT = "можешь оставить отзыв пожалуйста,дам подгон"
+ORDER_REVIEW_GIFT_TEXT = (
+    "https://docs.google.com/document/d/110B3JAbKHUc1QVQ2wMWSvVAg2F0loUjWyCIFcVraMvk/edit?usp=sharing\n"
+    "- твой подарок :)"
+)
 
 _LOT_LIMIT_ERROR_MARKERS = (
     "много предложений",
@@ -1779,6 +1783,14 @@ class RentalManager:
             await self.funpay.reply_review(order_id, reply_text)
         except Exception as exc:
             logger.error("Не удалось ответить на отзыв к заказу #%s: %s", order_id, exc)
+
+        # Send the promised gift link in the buyer's chat (at most once per order)
+        if msg.chat_id and self.storage.try_claim_order_event(order_id, "review_gift_sent"):
+            try:
+                await self.funpay.send_message(msg.chat_id, ORDER_REVIEW_GIFT_TEXT)
+                logger.info("🎁 Отправлен подарок за отзыв в чат покупателя (заказ #%s)", order_id)
+            except Exception as exc:
+                logger.error("Не удалось отправить подарок за отзыв #%s: %s", order_id, exc)
 
     async def handle_new_message_event(self, event: NewMessageEvent) -> None:
         msg: Message = event.message
