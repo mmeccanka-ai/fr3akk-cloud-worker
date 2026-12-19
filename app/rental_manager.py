@@ -1410,13 +1410,24 @@ class RentalManager:
                 short_description=short_desc,
             )
             if resolved is None:
-                # Non-rental lot purchased on our store -> send the 1-time 'Заказ выполнен...' prompt!
+                # Non-rental lot purchased on our store -> send 1-time 'Заказ выполнен...' prompt & notify Telegram!
                 self.storage.try_claim_order_event(order_id, "non_rental_checked")
                 other_chat_id = await self.funpay.resolve_buyer_chat_id(
                     chat_id=details.chat_id or fallback_chat_id,
                     buyer_id=details.buyer_id or fallback_buyer_id,
                 )
                 await self._send_order_completed_prompt_once(order_id, other_chat_id)
+                if self.storage.try_claim_order_event(order_id, "tg_non_rental_notified"):
+                    other_buyer = parsed_buyer or details.buyer_username or fallback_buyer_name or "Покупатель"
+                    item_label = (short_desc or fallback_desc or game_category or details.title).strip()
+                    sym = self.balance_monitor.currency_symbol
+                    await self._notify_seller(
+                        f"🛒 Новый заказ #{order_id}!\n"
+                        f"👤 Покупатель: {other_buyer}\n"
+                        f"📦 Товар: {item_label}\n"
+                        f"💵 Сумма: {float(details.price):.2f} {sym}",
+                        None,
+                    )
                 return
 
             kosell_product_id, duration_hours, game_name, fp_lot_id = resolved

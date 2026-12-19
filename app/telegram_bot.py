@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from app.config import TelegramConfig
+
+if TYPE_CHECKING:
+    from app.storage import BotStorage
 
 logger = logging.getLogger("KosellBot.Telegram")
 
@@ -28,8 +31,12 @@ class TelegramController:
         on_disable_all: Callable[[], Awaitable[str]],
         on_orders: Callable[[], Awaitable[str]],
         on_toggle_ai: Callable[[bool], Awaitable[str]],
+        storage: BotStorage | None = None,
+        on_admin_bound: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
+        self._storage = storage
+        self._on_admin_bound = on_admin_bound
         self._on_status = on_status
         self._on_balance = on_balance
         self._on_sync = on_sync
@@ -40,6 +47,21 @@ class TelegramController:
         self._offset = 0
         self._stop_event = asyncio.Event()
         self._client = httpx.AsyncClient(timeout=40.0)
+        self._load_persisted_admins()
+
+    def _load_persisted_admins(self) -> None:
+        if self._storage is None:
+            return
+        saved = self._storage.get_kv("tg_admin_chat_ids", [])
+        if isinstance(saved, list):
+            merged = list(dict.fromkeys([*self.config.admin_chat_ids, *(int(x) for x in saved if str(x).lstrip("-").isdigit())]))
+            self.config.admin_chat_ids = merged
+
+    def _persist_admin(self, chat_id: int) -> None:
+        if chat_id not in self.config.admin_chat_ids:
+            self.config.admin_chat_ids.append(chat_id)
+        if self._storage is not None:
+            self._storage.set_kv("tg_admin_chat_ids", list(self.config.admin_chat_ids))
 
     @property
     def is_enabled(self) -> bool:
@@ -161,13 +183,16 @@ class TelegramController:
             return
 
         if not self.config.admin_chat_ids:
-            await self.send_message(
-                chat_id,
-                f"👋 Привет! Ваш Telegram Chat ID: {chat_id}\n"
-                f"Добавьте его в config.json -> telegram.admin_chat_ids (или переменную TELEGRAM_ADMIN_IDS), "
-                f"чтобы управлять KosellRentalBot.",
-            )
-            return
+            self._persist_admin(chat_id)
+            logger.info("✅ Автоматически привязан владелец Telegram Chat ID: %s", chat_id)
+            await self.send_message(chat_id, "привет fr3akk")
+            if self._on_admin_bound is not None:
+                try:
+                    await self._on_admin_bound()
+                except Exception:
+                    pass
+            if text.split()[0].lower().split("@")[0] not in ("/start", "/help"):
+                return
 
         if not self._is_admin(chat_id):
             await self.send_message(chat_id, "⛔ Доступ запрещён.")

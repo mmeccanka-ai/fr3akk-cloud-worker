@@ -107,6 +107,8 @@ class KosellRentalBotApp:
             on_disable_all=self._tg_disable_all,
             on_orders=self._tg_orders,
             on_toggle_ai=self._tg_toggle_ai,
+            storage=self.storage,
+            on_admin_bound=lambda: self.state_sync.backup_once(force=True),  # type: ignore[arg-type]
         )
 
         self.ai_responder = AIResponder(
