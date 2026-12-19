@@ -91,7 +91,9 @@
   "telegram": {
     "enabled": true,
     "bot_token": "",
-    "admin_chat_ids": []
+    "admin_chat_ids": [
+      8343187746
+    ]
   },
   "messages": {
     "account_issued": "✅ Спасибо за покупку! Ваша аренда готова:\n🎮 Игра: {game}\n⏳ Срок: {hours_text} (до {expires_at})\n🔑 Логин Steam: {login}\n🔐 Пароль Steam: {password}\n🧾 Номер аренды: {rental_number}\n\n📲 Чтобы получить код Steam Guard, просто напишите в этот чат: !код\n⭐ Если всё понравилось — не забудьте подтвердить заказ и оставить отзыв!",

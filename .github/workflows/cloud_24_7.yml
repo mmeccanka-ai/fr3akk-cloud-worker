@@ -35,6 +35,7 @@ jobs:
           FUNPAY_PROXY: ${{ secrets.FUNPAY_PROXY }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
           DATA_DIR: data
           HIDE_PUBLIC_STATS: "1"
           MAX_RUNTIME_SECONDS: "19800"

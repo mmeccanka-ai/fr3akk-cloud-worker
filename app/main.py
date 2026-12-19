@@ -361,6 +361,16 @@ class KosellRentalBotApp:
                 break
             except Exception as exc:
                 logger.error("Сбой FunPay Runner: %s. Перезапуск через 10 секунд...", exc)
+                err_txt = str(exc)
+                if "UnauthorizedError" in type(exc).__name__ or "not authenticated" in err_txt.lower() or "userid=0" in err_txt.lower():
+                    now_m = time.monotonic()
+                    if now_m - getattr(self, "_last_auth_alert_at", 0.0) > 1800.0:
+                        self._last_auth_alert_at = now_m
+                        await self.notify_seller(
+                            "🔑 ВНИМАНИЕ: FunPay разлогинил сессию (golden_key устарел, userId=0)!\n"
+                            "Бот не видит чаты и заказы, пока не обновлён golden_key.",
+                            None,
+                        )
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=10.0)
                 except asyncio.TimeoutError:
@@ -399,7 +409,15 @@ class KosellRentalBotApp:
             await self.web_server.start()
 
         try:
-            await self.funpay.initialize()
+            try:
+                await self.funpay.initialize()
+            except Exception as auth_exc:
+                await self.notify_seller(
+                    f"🔑 Ошибка входа в FunPay (golden_key устарел / userId=0): {auth_exc}\n"
+                    f"Обновите FunPay golden_key!",
+                    None,
+                )
+                raise
             bal = await self.balance_monitor.check_balance()
             logger.info(
                 "KOSell подключён. Текущий баланс: %.2f %s",

@@ -177,6 +177,7 @@ class RentalManager:
         self._verified_rental_chats: dict[str, float] = {}
         self._seller_outgoing_chats: set[str] = set()
         self._lot_cap_reached_until: float = 0.0
+        self._prompt_lock = asyncio.Lock()
         self.last_sync_at: float | None = None
         self.last_sync_summary: str = "Ещё не выполнялась"
 
@@ -1411,12 +1412,13 @@ class RentalManager:
             )
             if resolved is None:
                 # Non-rental lot purchased on our store -> send 1-time 'Заказ выполнен...' prompt & notify Telegram!
-                self.storage.try_claim_order_event(order_id, "non_rental_checked")
                 other_chat_id = await self.funpay.resolve_buyer_chat_id(
                     chat_id=details.chat_id or fallback_chat_id,
                     buyer_id=details.buyer_id or fallback_buyer_id,
                 )
-                await self._send_order_completed_prompt_once(order_id, other_chat_id)
+                sent_ok = await self._send_order_completed_prompt_once(order_id, other_chat_id)
+                if sent_ok:
+                    self.storage.try_claim_order_event(order_id, "non_rental_checked")
                 if self.storage.try_claim_order_event(order_id, "tg_non_rental_notified"):
                     other_buyer = parsed_buyer or details.buyer_username or fallback_buyer_name or "Покупатель"
                     item_label = (short_desc or fallback_desc or game_category or details.title).strip()
@@ -1700,17 +1702,21 @@ class RentalManager:
 
     async def _send_order_completed_prompt_once(
         self, order_id: str, chat_id: int | str | None
-    ) -> None:
+    ) -> bool:
         """Send 1-time 'Заказ выполнен...' confirmation prompt to buyer for ANY purchased lot."""
         if chat_id is None:
-            return
-        if not self.storage.try_claim_order_event(order_id, "order_completed_prompt"):
-            return
-        try:
-            await self.funpay.send_message(chat_id, ORDER_COMPLETED_PROMPT_TEXT)
-            logger.info("📩 Отправлена просьба подтвердить заказ #%s (1 раз)", order_id)
-        except Exception as exc:
-            logger.warning("Не удалось отправить просьбу подтвердить заказ #%s: %s", order_id, exc)
+            return False
+        async with self._prompt_lock:
+            if self.storage.has_order_event(order_id, "order_completed_prompt"):
+                return True
+            try:
+                await self.funpay.send_message(chat_id, ORDER_COMPLETED_PROMPT_TEXT)
+                self.storage.try_claim_order_event(order_id, "order_completed_prompt")
+                logger.info("📩 Отправлена просьба подтвердить заказ #%s (1 раз)", order_id)
+                return True
+            except Exception as exc:
+                logger.warning("Не удалось отправить просьбу подтвердить заказ #%s: %s", order_id, exc)
+                return False
 
     def _is_self_as_buyer_system_msg(self, text: str) -> bool:
         uname = (getattr(self.funpay, "username", "") or "").strip().lower()
