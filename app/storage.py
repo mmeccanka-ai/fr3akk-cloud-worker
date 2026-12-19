@@ -131,6 +131,13 @@ class BotStorage:
                 CREATE INDEX IF NOT EXISTS idx_rental_orders_chat
                     ON rental_orders (funpay_chat_id, created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS order_events (
+                    funpay_order_id TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (funpay_order_id, event_kind)
+                );
+
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -561,3 +568,27 @@ class BotStorage:
                 (str(chat_id), limit),
             ).fetchall()
             return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    # ---------- Once-Per-Order Event Deduplication ----------
+
+    def has_order_event(self, funpay_order_id: str, event_kind: str) -> bool:
+        clean_id = funpay_order_id.lstrip("#").strip()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM order_events WHERE funpay_order_id = ? AND event_kind = ?",
+                (clean_id, event_kind),
+            ).fetchone()
+            return row is not None
+
+    def try_claim_order_event(self, funpay_order_id: str, event_kind: str) -> bool:
+        """Atomically record (order_id, event_kind) once; return True only on the first call."""
+        clean_id = funpay_order_id.lstrip("#").strip()
+        if not clean_id:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO order_events (funpay_order_id, event_kind, created_at) VALUES (?, ?, ?)",
+                (clean_id, event_kind, time.time()),
+            )
+            self._conn.commit()
+            return (cur.rowcount or 0) > 0

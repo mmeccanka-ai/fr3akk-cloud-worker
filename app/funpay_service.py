@@ -39,6 +39,7 @@ class EnrichedOrder:
     game_category: str
     short_description: str
     buyer_username: str
+    is_my_sale: bool = True
 
 
 @dataclass
@@ -419,6 +420,13 @@ class FunPayService:
             await self.client.orders.refund(order_id)
             logger.info("💸 Выполнен автоматический возврат средств по заказу #%s", order_id)
 
+    async def reply_review(self, order_id: str, text: str) -> str:
+        """Reply as seller to a buyer's order review via POST /orders/review."""
+        async with self._write_lock:
+            res = await self.client.orders.reply_review(order_id, text)
+            logger.info("⭐ Отправлен ответ на отзыв к заказу #%s", order_id)
+            return res
+
     async def get_order(self, order_id: str) -> Order:
         return await self.client.orders.get_order(order_id)
 
@@ -457,11 +465,24 @@ class FunPayService:
             if chat_hdr is not None:
                 buyer_name = chat_hdr.get_text(" ", strip=True)
 
+        is_my_sale = True
+        if order.seller_id is not None and self.user_id:
+            is_my_sale = order.seller_id == self.user_id
+        elif self.username and buyer_name and buyer_name.strip().lower() == self.username.strip().lower():
+            is_my_sale = False
+        else:
+            btn_texts = " ".join(
+                b.get_text(" ", strip=True).lower() for b in soup.select("button, .btn")
+            )
+            if "подтвердить выполнение заказа" in btn_texts and "вернуть деньги" not in btn_texts:
+                is_my_sale = False
+
         return EnrichedOrder(
             order=order,
             game_category=game_cat,
             short_description=short_desc,
             buyer_username=buyer_name,
+            is_my_sale=is_my_sale,
         )
 
     async def send_message(self, chat_id: int | str, text: str) -> None:

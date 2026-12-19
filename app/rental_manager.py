@@ -62,6 +62,24 @@ _DURATION_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 
+ORDER_COMPLETED_PROMPT_TEXT = (
+    "Заказ выполнен. Пожалуйста, зайдите в раздел «Покупки», выберите его в списке "
+    "и нажмите кнопку «Подтвердить выполнение заказа»."
+)
+ORDER_CONFIRMED_REVIEW_ASK_TEXT = "можешь оставить отзыв пожалуйста,дам подгон"
+
+_LOT_LIMIT_ERROR_MARKERS = (
+    "много предложений",
+    "лимит предложений",
+    "too many offers",
+    "lot editor form not found",
+)
+
+
+def _is_lot_limit_error(exc: BaseException) -> bool:
+    combined = f"{exc} {getattr(exc, 'field_errors', '')}".lower()
+    return any(m in combined for m in _LOT_LIMIT_ERROR_MARKERS)
+
 
 def _norm(text: str) -> str:
     return " ".join((text or "").lower().split())
@@ -154,6 +172,7 @@ class RentalManager:
         self._chat_context_cache: dict[str, tuple[float, ChatRentalContext]] = {}
         self._verified_rental_chats: dict[str, float] = {}
         self._seller_outgoing_chats: set[str] = set()
+        self._lot_cap_reached_until: float = 0.0
         self.last_sync_at: float | None = None
         self.last_sync_summary: str = "Ещё не выполнялась"
 
@@ -375,7 +394,7 @@ class RentalManager:
                         removed = await self._delete_lots_for_product(pid)
                         stats["deactivated"] += removed
 
-            lot_limit_hit = False
+            lot_limit_hit = time.monotonic() < self._lot_cap_reached_until
             for mapping in mappings:
                 if self._stop_event.is_set():
                     logger.info("Синхронизация прервана по запросу остановки.")
@@ -470,11 +489,12 @@ class RentalManager:
                                 fixed_template_fields,
                             )
                         except Exception as exc:
-                            if "Lot editor form not found" in str(exc):
+                            if _is_lot_limit_error(exc):
                                 lot_limit_hit = True
-                                logger.warning(
-                                    "ℹ️ Достигнут лимит FunPay на количество лотов (500 шт.) — "
-                                    "создание новых лотов приостановлено, синхронизация наличия 500 текущих лотов продолжается."
+                                self._lot_cap_reached_until = time.monotonic() + 1800.0
+                                logger.info(
+                                    "ℹ️ FunPay сообщил о лимите лотов («Много предложений») — "
+                                    "добавление новых лотов остановлено, синхронизация текущих лотов продолжается."
                                 )
                             else:
                                 raise
@@ -485,7 +505,7 @@ class RentalManager:
                         first_existing = next(iter(existing_for_game.values()))
                         game_template_fields = await self.funpay.get_lot_fields(first_existing.funpay_lot_id)
 
-                    await self._sync_from_template(
+                    created_stopped = await self._sync_from_template(
                         mapping=mapping,
                         product=product,
                         template_fields=game_template_fields,
@@ -494,6 +514,8 @@ class RentalManager:
                         subcat_lots_cache=subcat_lots_cache,
                         allow_create_new=not lot_limit_hit,
                     )
+                    if created_stopped:
+                        lot_limit_hit = True
                 except Exception as exc:
                     stats["errors"] += 1
                     logger.exception(
@@ -565,12 +587,12 @@ class RentalManager:
         stats: dict[str, int],
         subcat_lots_cache: dict[int, list],
         allow_create_new: bool = True,
-    ) -> None:
-        """Create and sync lots for every selected duration (e.g. 3/6/12/24/48/96h) from seller template."""
+    ) -> bool:
+        """Create and sync lots for every selected duration. Returns True if FunPay hit 'Много предложений'."""
         product_id = product.id if product else (mapping.kosell_product_id or 0)
         if product_id <= 0:
             logger.warning("Игра '%s' не найдена на KOSell — пропуск.", mapping.name or mapping.kosell_search)
-            return
+            return False
 
         group_key = -product_id  # negative key distinguishes template-created groups from base_lot_id groups
         existing_lots = self.storage.get_managed_lots_for_base(group_key)
@@ -591,9 +613,10 @@ class RentalManager:
 
         game_norm = _norm(game_name)
 
+        lot_cap_hit_here = False
         for h in durations:
             if self._stop_event.is_set():
-                return
+                return lot_cap_hit_here
             is_duration_in_stock = duration_available.get(h, False)
             should_active = (not balance_locked) and is_duration_in_stock
             cost = quotes.get(h)
@@ -708,7 +731,7 @@ class RentalManager:
                     known_ids.add(adopted_cand.id)
 
             if rec is None:
-                if not allow_create_new:
+                if not allow_create_new or lot_cap_hit_here:
                     continue
                 try:
                     new_lot_id = await self.funpay.clone_and_create_lot(
@@ -723,6 +746,15 @@ class RentalManager:
                         known_lot_ids=known_ids,
                     )
                 except Exception as exc:
+                    if _is_lot_limit_error(exc):
+                        lot_cap_hit_here = True
+                        self._lot_cap_reached_until = time.monotonic() + 1800.0
+                        logger.info(
+                            "ℹ️ FunPay сообщил «Много предложений» при добавлении '%s' — "
+                            "прекращаю попытки добавлять новые лоты.",
+                            game_name,
+                        )
+                        break
                     field_errs = getattr(exc, "field_errors", None)
                     logger.error(
                         "Не удалось создать лот '%s' (%s) в node=%s: %s (fields=%s)",
@@ -820,6 +852,7 @@ class RentalManager:
             last_bot_base_price=None,
             manual_price_multiplier=1.0,
         )
+        return lot_cap_hit_here
 
     async def _sync_from_base_lot(
         self,
@@ -1214,6 +1247,8 @@ class RentalManager:
                 break
             if order.status is not OrderStatus.PAID:
                 continue
+            if self.storage.has_order_event(order.id, "non_rental_checked"):
+                continue
             existing = self.storage.get_order(order.id)
             if existing and existing.status in ("processing", "delivered", "extended", "refunded", "failed"):
                 continue
@@ -1274,6 +1309,9 @@ class RentalManager:
             removed_remote = True
 
         self.storage.delete_managed_lot(rec.base_lot_id, rec.hours)
+        if removed_remote:
+            # A slot was just freed on FunPay -> allow creating/restoring lots again!
+            self._lot_cap_reached_until = 0.0
         return removed_remote
 
     async def _delete_lots_for_product(self, kosell_product_id: int) -> int:
@@ -1314,6 +1352,7 @@ class RentalManager:
             game_category = ""
             short_desc = ""
             parsed_buyer = ""
+            is_my_sale = True
             try:
                 if hasattr(self.funpay, "get_order_enriched"):
                     enriched = await self.funpay.get_order_enriched(order_id)
@@ -1321,6 +1360,7 @@ class RentalManager:
                     game_category = enriched.game_category
                     short_desc = enriched.short_description
                     parsed_buyer = enriched.buyer_username
+                    is_my_sale = enriched.is_my_sale
                 else:
                     details = await self.funpay.get_order(order_id)
             except Exception as exc:
@@ -1328,6 +1368,8 @@ class RentalManager:
                 return
 
             if details.status is not OrderStatus.PAID:
+                return
+            if not is_my_sale:
                 return
             if details.seller_id is not None and self.funpay.user_id and details.seller_id != self.funpay.user_id:
                 return
@@ -1364,11 +1406,13 @@ class RentalManager:
                 short_description=short_desc,
             )
             if resolved is None:
-                logger.debug(
-                    "Заказ #%s ('%s') не относится к аренде KOSell — пропуск.",
-                    order_id,
-                    short_desc or fallback_desc or details.title,
+                # Non-rental lot purchased on our store -> send the 1-time 'Заказ выполнен...' prompt!
+                self.storage.try_claim_order_event(order_id, "non_rental_checked")
+                other_chat_id = await self.funpay.resolve_buyer_chat_id(
+                    chat_id=details.chat_id or fallback_chat_id,
+                    buyer_id=details.buyer_id or fallback_buyer_id,
                 )
+                await self._send_order_completed_prompt_once(order_id, other_chat_id)
                 return
 
             kosell_product_id, duration_hours, game_name, fp_lot_id = resolved
@@ -1460,6 +1504,7 @@ class RentalManager:
                     rental_number=rental.rental_number,
                 )
                 await self.funpay.send_message(chat_id, buyer_text)
+                await self._send_order_completed_prompt_once(order_id, chat_id)
 
                 order_rec.rental_uid = rental.rental_uid
                 order_rec.rental_number = rental.rental_number
@@ -1638,16 +1683,116 @@ class RentalManager:
 
         return False
 
+    async def _send_order_completed_prompt_once(
+        self, order_id: str, chat_id: int | str | None
+    ) -> None:
+        """Send 1-time 'Заказ выполнен...' confirmation prompt to buyer for ANY purchased lot."""
+        if chat_id is None:
+            return
+        if not self.storage.try_claim_order_event(order_id, "order_completed_prompt"):
+            return
+        try:
+            await self.funpay.send_message(chat_id, ORDER_COMPLETED_PROMPT_TEXT)
+            logger.info("📩 Отправлена просьба подтвердить заказ #%s (1 раз)", order_id)
+        except Exception as exc:
+            logger.warning("Не удалось отправить просьбу подтвердить заказ #%s: %s", order_id, exc)
+
+    def _is_self_as_buyer_system_msg(self, text: str) -> bool:
+        uname = (getattr(self.funpay, "username", "") or "").strip().lower()
+        if not uname:
+            return False
+        low = " ".join((text or "").lower().split())
+        return f"покупатель {uname} " in f"{low} " or f"buyer {uname} " in f"{low} "
+
+    async def _handle_order_confirmed_event(self, msg: Message) -> None:
+        """When buyer confirms ANY order on our store -> ask for a review once."""
+        order_id = (msg.order_id or "").lstrip("#").strip()
+        if not order_id or self._is_self_as_buyer_system_msg(msg.text or ""):
+            return
+        if hasattr(self.funpay, "get_order_enriched"):
+            try:
+                enr = await self.funpay.get_order_enriched(order_id)
+                if not enr.is_my_sale:
+                    return
+            except Exception:
+                pass
+        if not self.storage.try_claim_order_event(order_id, "order_confirmed_review_ask"):
+            return
+        try:
+            await self.funpay.send_message(msg.chat_id, ORDER_CONFIRMED_REVIEW_ASK_TEXT)
+            logger.info("💬 Покупатель подтвердил заказ #%s — отправлена просьба об отзыве", order_id)
+        except Exception as exc:
+            logger.error("Не удалось отправить просьбу об отзыве для #%s: %s", order_id, exc)
+
+    async def _handle_feedback_event(self, msg: Message) -> None:
+        """When buyer leaves/edits a review on ANY order -> reply '<Название товара>\\nСпасибо за покупку!'."""
+        if not hasattr(self.funpay, "reply_review"):
+            return
+        order_id = (msg.order_id or "").lstrip("#").strip()
+        if not order_id or self._is_self_as_buyer_system_msg(msg.text or ""):
+            return
+
+        event_key = (
+            "review_replied"
+            if msg.type is MessageType.NEW_FEEDBACK
+            else f"review_replied_edit_{msg.id}"
+        )
+        product_title = ""
+        if hasattr(self.funpay, "get_order_enriched"):
+            try:
+                enr = await self.funpay.get_order_enriched(order_id)
+                if not enr.is_my_sale:
+                    return
+                product_title = (
+                    enr.short_description
+                    or enr.game_category
+                    or (enr.order.subcategory_name or "")
+                ).strip()
+                if not product_title and enr.order.title and not enr.order.title.lower().startswith("заказ"):
+                    product_title = enr.order.title.strip()
+            except Exception as exc:
+                logger.warning("Не удалось получить название товара для отзыва #%s: %s", order_id, exc)
+        elif hasattr(self.funpay, "get_order"):
+            try:
+                ord_obj = await self.funpay.get_order(order_id)
+                if ord_obj.seller_id is not None and self.funpay.user_id and ord_obj.seller_id != self.funpay.user_id:
+                    return
+                if ord_obj.title and not ord_obj.title.lower().startswith("заказ"):
+                    product_title = ord_obj.title.strip()
+                elif ord_obj.subcategory_name:
+                    product_title = ord_obj.subcategory_name.strip()
+            except Exception:
+                pass
+
+        if not product_title:
+            rec = self.storage.get_order(order_id)
+            if rec and rec.game_name:
+                product_title = rec.game_name.strip()
+            else:
+                product_title = "Товар"
+
+        if not self.storage.try_claim_order_event(order_id, event_key):
+            return
+
+        reply_text = f"{product_title}\nСпасибо за покупку!"
+        try:
+            await self.funpay.reply_review(order_id, reply_text)
+        except Exception as exc:
+            logger.error("Не удалось ответить на отзыв к заказу #%s: %s", order_id, exc)
+
     async def handle_new_message_event(self, event: NewMessageEvent) -> None:
         msg: Message = event.message
         if msg.is_system:
-            # Instant backup order trigger as soon as FunPay posts the payment system message in chat!
             if msg.type is MessageType.ORDER_PURCHASED and msg.order_id:
                 await self.fulfill_order_by_id(
                     msg.order_id,
                     fallback_chat_id=msg.chat_id,
                     fallback_desc=msg.text or "",
                 )
+            elif msg.type in (MessageType.ORDER_CONFIRMED, MessageType.ORDER_CONFIRMED_BY_ADMIN) and msg.order_id:
+                await self._handle_order_confirmed_event(msg)
+            elif msg.type in (MessageType.NEW_FEEDBACK, MessageType.FEEDBACK_CHANGED) and msg.order_id:
+                await self._handle_feedback_event(msg)
             return
 
         chat_id_str = str(msg.chat_id)
@@ -2022,6 +2167,7 @@ class RentalManager:
                 f"⏳ Новое время окончания: {new_exp_msk}\n"
                 f"📲 Код Steam Guard по-прежнему доступен по команде !код.",
             )
+            await self._send_order_completed_prompt_once(order_id, chat_id)
 
             sym = self.balance_monitor.currency_symbol
             profit = round(sale_price - ext_rec.cost_paid, 2)
