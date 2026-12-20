@@ -280,6 +280,9 @@ class RentalManager:
 
     async def disable_all_managed_lots(self, *, reason_balance: bool = True) -> int:
         """Deactivate all managed FunPay lots immediately."""
+        if self.config.freeze_lot_changes:
+            logger.info("Изменение лотов отключено (freeze_lot_changes=True) — пропуск disable_all_managed_lots.")
+            return 0
         changed = 0
         for rec in self.storage.get_all_managed_lots():
             try:
@@ -316,6 +319,10 @@ class RentalManager:
         """Synchronize every configured (or all KOSell) game across configured rental durations."""
         async with self._sync_lock:
             stats = {"games": 0, "created": 0, "updated": 0, "activated": 0, "deactivated": 0, "errors": 0}
+            if self.config.freeze_lot_changes:
+                self.last_sync_at = time.time()
+                self.last_sync_summary = "Добавление и удаление лотов отключено (ждём снятия лимита «Много предложений»)"
+                return stats
 
             try:
                 by_id, all_products = await self._fetch_products_map()
@@ -1282,6 +1289,8 @@ class RentalManager:
 
     async def _delete_single_managed_lot(self, rec: ManagedLotRecord) -> bool:
         """Delete one managed lot from FunPay and remove its managed_lots row so it re-creates when back in stock."""
+        if self.config.freeze_lot_changes:
+            return False
         removed_remote = False
         try:
             if hasattr(self.funpay, "delete_lot"):
@@ -1321,7 +1330,7 @@ class RentalManager:
 
     async def _delete_lots_for_product(self, kosell_product_id: int) -> int:
         """Immediately DELETE all managed FunPay lots for an out-of-stock (in cooldown) KOSell game."""
-        if kosell_product_id <= 0:
+        if kosell_product_id <= 0 or self.config.freeze_lot_changes:
             return 0
         deleted = 0
         lots_map = self.storage.get_managed_lots_for_base(-kosell_product_id)
@@ -1577,10 +1586,14 @@ class RentalManager:
 
                     try:
                         if refunded_ok:
+                            lot_note = (
+                                " и временно удалил лот с витрины — как только аккаунт освободится, лот снова появится"
+                                if deleted_cnt > 0
+                                else ""
+                            )
                             buyer_msg = (
                                 f"💸 К сожалению, все аккаунты «{order_rec.game_name}» сейчас в КД (разобраны в аренду). "
-                                f"Я сразу автоматически вернул вам деньги за заказ #{order_id} и временно удалил лот с витрины — "
-                                f"как только аккаунт освободится, лот снова появится!"
+                                f"Я сразу автоматически вернул вам деньги за заказ #{order_id}{lot_note}!"
                             )
                         else:
                             buyer_msg = (
@@ -2051,7 +2064,20 @@ class RentalManager:
                 pass
 
         extend_lot_id: int | None = None
-        if existing_ext_id:
+        if self.config.freeze_lot_changes:
+            if existing_ext_id:
+                extend_lot_id = int(existing_ext_id)
+            else:
+                await self.funpay.send_message(
+                    chat_id,
+                    "⚠️ Автосоздание новых лотов продления временно приостановлено. Продавец уже уведомлён и поможет продлить аренду!",
+                )
+                await self._notify_seller(
+                    f"⏱ Покупатель {order.buyer_username} хочет продлить «{order.game_name}» (создание лотов заморожено).",
+                    None,
+                )
+                return
+        elif existing_ext_id:
             try:
                 await self.funpay.update_lot(
                     lot_id=int(existing_ext_id),

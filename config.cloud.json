@@ -5,6 +5,7 @@
   "kosell_verify_before_issue": true,
   "sync_interval_seconds": 60,
   "runner_delay_seconds": 4.0,
+  "freeze_lot_changes": true,
   "data_dir": "data",
   "log_level": "INFO",
   "template": {

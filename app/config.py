@@ -297,6 +297,10 @@ class BotConfig(BaseModel):
 
     sync_interval_seconds: int = Field(default=60, ge=20, le=3600)
     runner_delay_seconds: float = Field(default=4.0, ge=2.0, le=30.0)
+    freeze_lot_changes: bool = Field(
+        default=False,
+        description="Pause all automatic adding, deleting, and editing of FunPay lots",
+    )
     data_dir: str = Field(default="data")
     log_level: str = Field(default="INFO")
 
@@ -338,6 +342,8 @@ def _apply_env_overrides(data: dict) -> dict:
         data["log_level"] = env["LOG_LEVEL"].strip().upper()
     if env.get("DATA_DIR"):
         data["data_dir"] = env["DATA_DIR"].strip()
+    if env.get("FREEZE_LOT_CHANGES"):
+        data["freeze_lot_changes"] = env["FREEZE_LOT_CHANGES"].strip().lower() in ("1", "true", "yes")
 
     if env.get("PORT"):
         data.setdefault("web", {})["port"] = int(env["PORT"])
